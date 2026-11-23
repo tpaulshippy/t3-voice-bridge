@@ -16,25 +16,25 @@ Telegram allows exactly **one** `getUpdates` holder per bot, so there is one
 inbound poller total. Outbound senders (`sendVoice`) don't conflict, so each
 machine voices its own local threads:
 
-- **shipmate (cloud, primary)**: outbound + inbound via systemd user units.
-  Watches shipmate threads, injects into shipmate threads.
+- **OracleVM (cloud, primary)**: outbound + inbound via systemd user units.
+  Watches local threads, injects into local threads.
 - **Mac (satellite)**: outbound only, via a launchd agent. Watches Mac
   threads, voices them to the same Telegram chat.
 
 Cross-machine reply routing: the Mac outbound syncs its
-`message_id → thread` map into shipmate's `state.json` over SSH after every
-send (see `routing_sync_ssh`), tagging values `mac:`. Shipmate's inbound
+`message_id → thread` map into VM's `state.json` over SSH after every
+send (see `routing_sync_ssh`), tagging values `mac:`. VM's inbound
 injects `mac:`-prefixed targets into the Mac's T3 server over Tailscale
 (`mac_host:3773`, bearer in `mac_bearer`) instead of localhost.
 
 Thread links (`Open thread` on voice notes) go through a redirector so they
-open the native app: `serve.py` on shipmate answers
-`https://shipmate.tail23a145.ts.net:8443/t/<env>/<thread>` with a page that
+open the native app: `serve.py` on VM answers
+`https://{tailscaleHostName}:8443/t/<env>/<thread>` with a page that
 bounces to `t3code://threads/<env>/<thread>` (meta refresh + JS + a manual
-button). Both bridges set `t3_web_url` (and shipmate `mac_web_url`) to that
+button). Both bridges set `t3_web_url` (and VM `mac_web_url`) to that
 `/t` base. The same server serves `audio/` oggs for Slack link mode.
 
-## Setup (shipmate)
+## Setup (Oracle VM)
 
 1. Create a bot via [@BotFather](https://t.me/BotFather): `/newbot` → copy the token.
 2. Get your chat id: message your bot anything, then
@@ -95,7 +95,7 @@ curl -fL -O https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-
 
 Then `cp config.example.json config.json` and set `db_path` to
 `$HOME/.t3/userdata/statev2.sqlite`, plus `routing_sync_ssh` (below).
-The Mac needs SSH access to shipmate (`~/.ssh/config`: `Host shipmate`,
+The Mac needs SSH access to Oracle VM (`~/.ssh/config`: `Host {name}`,
 `User ubuntu`, `IdentityFile ~/.ssh/id_ed25519`).
 
 Run under launchd (`~/Library/LaunchAgents/com.t3.voice-bridge.plist`
@@ -115,8 +115,8 @@ logs in `bridge.log`.
 | `audio_retention_days` | (Slack link mode) delete files in `audio_dir` older than this; old links stop working | 7 |
 | `t3_web_url` | base for the tappable "Open thread" link: `<t3_web_url>/<env id>/<thread id>`. Point at the redirector `…/t` so it opens the native app; a raw `https://host:3773` stays in the browser | `t3code://threads` (plain text, not tappable) |
 | `t3_environment_id` | T3 environment id for that link; read from `~/.t3/userdata/environment-id` when unset | null |
-| `mac_web_url` | (shipmate) redirector base for `mac:`-thread links; falls back to `http://<mac_host>:3773` (browser, not app) | null |
-| `mac_environment_id` | (shipmate) Mac environment id for `mac:`-thread links; without it those links are omitted | null |
+| `mac_web_url` | (VM) redirector base for `mac:`-thread links; falls back to `http://<mac_host>:3773` (browser, not app) | null |
+| `mac_environment_id` | (VM) Mac environment id for `mac:`-thread links; without it those links are omitted | null |
 | `audio_dir` | dir served at `audio_base_url` (e.g. `python3 -m http.server 3901 --bind 127.0.0.1 --directory audio` + `tailscale serve --bg --https=13901 http://localhost:3901`) | `./audio` |
 | `telegram_bot_token` | BotFather token (required for real sends) | — |
 | `telegram_chat_id` | numeric chat id (required for real sends) | — |
@@ -131,8 +131,8 @@ logs in `bridge.log`.
 | `max_retries` | Telegram send retries with backoff | 3 |
 | `routing_sync_ssh` | (Mac only) ssh host of the inbound machine; after each send, merge our routing map into its `state.json` so replies route back to our threads. Unset = no sync | null |
 | `routing_sync_state` | remote `state.json` path for the sync above | `~/repos/t3-voice-bridge/state.json` |
-| `mac_bearer` | (shipmate inbound only) long-lived bearer minted **on the Mac** (`t3 auth session issue --scope orchestration:read --scope orchestration:operate --label shipmate-mac-inject --ttl 30d --token-only`) enabling inject into Mac threads | null |
-| `mac_host` | (shipmate inbound only) Mac Tailscale IP for ticket + WS-RPC | `100.84.1.93` |
+| `mac_bearer` | (VM inbound only) long-lived bearer minted **on the Mac** (`t3 auth session issue --scope orchestration:read --scope orchestration:operate --label vm-mac-inject --ttl 30d --token-only`) enabling inject into Mac threads | null |
+| `mac_host` | (VM inbound only) Mac Tailscale IP for ticket + WS-RPC | `100.84.1.93` |
 
 ## Watching only specific threads
 
@@ -158,7 +158,7 @@ history); with an empty list it starts at startup time.
 
 - **Token expired / 401 from Telegram**: create a fresh token with BotFather,
   update `config.json`, `systemctl --user restart t3-voice-bridge`
-  (shipmate) or `launchctl kickstart -k ...` (Mac).
+  (VM) or `launchctl kickstart -k ...` (Mac).
 - **409 Conflict from getUpdates**: another poller is holding the connection —
   normally this daemon itself vs. a one-off `--once --dry-run` probe (harmless,
   it retakes the poll). If persistent, two inbound instances are running;
@@ -166,7 +166,7 @@ history); with an empty list it starts at startup time.
 - **t3 auth expiry**: bridge mints via `t3 auth session issue --scope
   orchestration:read --label telegram-bridge --ttl 30d` automatically.
 - **`mac_bearer` expiry** (~30d): Mac-thread replies fail with auth errors.
-  Re-mint on the Mac (command above) and update shipmate's `config.json`,
+  Re-mint on the Mac (command above) and update VM's `config.json`,
   then `systemctl --user restart t3-voice-bridge-inbound`.
 - **Disk full**: models are ~350MB; `df -h` first. Free space under `~/repos`.
 - **ffmpeg errors**: check `bridge.log`; voice files must be opus/24000/mono
@@ -178,7 +178,7 @@ history); with an empty list it starts at startup time.
 
 ## Inbound: Telegram voice message → T3 thread
 
-Separate daemon (`inbound.py`, own systemd unit on shipmate). Long-polls Telegram
+Separate daemon (`inbound.py`, own systemd unit on VM). Long-polls Telegram
 `getUpdates` for voice/audio notes from `telegram_chat_id`, downloads the
 `.ogg`, converts to 16k mono wav, transcribes with faster-whisper, and
 injects the text with a 🎙 prefix via the local server
